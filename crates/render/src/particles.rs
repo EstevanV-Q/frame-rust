@@ -83,9 +83,20 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     let dir = select(inst.axis_size.xy, raw_dir / dir_len, dir_len > 1e-5);
     let z_len = length(u.model[2].xyz);
     let quad_scale = select(1.0, z_len, z_len > 1e-5);
-    let len_scale = select(quad_scale, select(quad_scale, dir_len, dir_len > 1e-5), inst.pos_rot.w > 0.5);
+    let is_trail = inst.pos_rot.w > 0.5;
+    let is_rope = inst.pos_rot.w >= 1.5;
+    let len_scale = select(quad_scale, select(quad_scale, dir_len, dir_len > 1e-5), is_trail);
+    // For tapered `rope` segments (`pos_rot.w = 2.0 + w1 / w0`), interpolate width smoothly
+    // from `w0` at the base (`c.y = -0.5`) to `w1` at the tip (`c.y = +0.5`) so consecutive
+    // segments join seamlessly with zero staircase steps.
+    let rope_taper = max(inst.pos_rot.w - 2.0, 0.0);
+    let seg_width = select(
+        inst.axis_size.z,
+        inst.axis_size.z * mix(1.0, rope_taper, c.y + 0.5),
+        is_rope,
+    );
     let right = vec2<f32>(dir.y, -dir.x);
-    let offset_2d = right * (c.x * inst.axis_size.z * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
+    let offset_2d = right * (c.x * seg_width * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
     let world_pos = vec3<f32>(
         world_center.x + offset_2d.x,
         world_center.y + offset_2d.y,
@@ -181,9 +192,20 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
     let dir = select(inst.axis_size.xy, raw_dir / dir_len, dir_len > 1e-5);
     let z_len = length(u.model[2].xyz);
     let quad_scale = select(1.0, z_len, z_len > 1e-5);
-    let len_scale = select(quad_scale, select(quad_scale, dir_len, dir_len > 1e-5), inst.pos_rot.w > 0.5);
+    let is_trail = inst.pos_rot.w > 0.5;
+    let is_rope = inst.pos_rot.w >= 1.5;
+    let len_scale = select(quad_scale, select(quad_scale, dir_len, dir_len > 1e-5), is_trail);
+    // For tapered `rope` segments (`pos_rot.w = 2.0 + w1 / w0`), interpolate width smoothly
+    // from `w0` at the base (`c.y = -0.5`) to `w1` at the tip (`c.y = +0.5`) so consecutive
+    // segments join seamlessly with zero staircase steps.
+    let rope_taper = max(inst.pos_rot.w - 2.0, 0.0);
+    let seg_width = select(
+        inst.axis_size.z,
+        inst.axis_size.z * mix(1.0, rope_taper, c.y + 0.5),
+        is_rope,
+    );
     let right = vec2<f32>(dir.y, -dir.x);
-    let offset_2d = right * (c.x * inst.axis_size.z * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
+    let offset_2d = right * (c.x * seg_width * quad_scale) + dir * (c.y * inst.axis_size.w * len_scale);
     let world_pos = vec3<f32>(
         world_center.x + offset_2d.x,
         world_center.y + offset_2d.y,
@@ -820,7 +842,7 @@ impl ParticleCustomShader {
                             min_length,
                             max_length,
                         } => [length, max_length, min_length, 0.0],
-                        RendererKind::Sprite => [0.0, 1.0, 0.0, 0.0],
+                        RendererKind::Sprite | RendererKind::Rope => [0.0, 1.0, 0.0, 0.0],
                     };
                     write_f32s(buf, off, &v);
                 }
@@ -953,7 +975,9 @@ enum RendererKind {
         min_length: f32,
         max_length: f32,
     },
-    /// Ribbon/rope trail (`ropetrail` / `rope`) where `length` is trail duration in seconds
+    /// Connected continuous ribbon (`rope`) stitching consecutive emitted particles end-to-end.
+    Rope,
+    /// Ribbon/rope trail (`ropetrail`) where `length` is trail duration in seconds
     /// (`world_length = speed * length`), NOT a multiplier on `half_size * tex_aspect`.
     RopeTrail {
         length: f32,
@@ -2045,120 +2069,186 @@ impl ParticleLayer {
         scratch_instances.clear();
 
         let frame_count = self.sprite_uv_frames.len();
-        for p in particles.iter() {
-            if p.alpha <= 0.001 || p.size <= 1e-5 {
-                continue;
-            }
-            // In Wallpaper Engine, `sizerandom` specifies a half-scale particle size (`size * 0.5`)
-            // in local emitter space; scaling by `0.5` aligns fog, light shafts, leaves, fireflies,
-            // and raindrops with real WE proportions.
-            let half_size = p.size * 0.5;
-            let (dir_x, dir_y, mut width, mut height, is_trail_flag) = match self.renderer_kind {
-                RendererKind::Sprite => {
-                    let (s, c) = p.rot_z.sin_cos();
-                    (s, c, half_size, half_size * self.tex_aspect, 0.0f32)
-                }
-                RendererKind::SpriteTrail {
-                    length,
-                    min_length,
-                    max_length,
-                } => {
-                    let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
-                    let (dx, dy) = if raw_speed > 1e-3 {
-                        (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
-                    } else {
-                        (0.0, 1.0)
-                    };
-                    // WE `spritetrail` (`ComputeParticleTrailTangents` + `ComputeParticlePosition`):
-                    // shares the same `in_ParticleSize = size * 0.5` basis as `Sprite`, stretching
-                    // along the effective velocity (`raw_speed * speed_mult * length * tex_aspect`).
-                    let eff_speed = raw_speed * self.speed_mult.max(0.0);
-                    let up_scale = (eff_speed * length)
-                        .min(max_length)
-                        .max(min_length.max(1.0));
-                    (
-                        dx,
-                        dy,
-                        half_size,
-                        half_size * up_scale * self.tex_aspect,
-                        1.0f32,
-                    )
-                }
-                RendererKind::RopeTrail {
-                    length,
-                    min_length,
-                    max_length,
-                } => {
-                    let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
-                    let (dx, dy) = if raw_speed > 1e-3 {
-                        (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
-                    } else {
-                        (0.0, 1.0)
-                    };
-                    // WE `ropetrail`/`rope` ribbons span full `p.size` across the trail normal
-                    // (`±0.5 * size`) and stretch along velocity with half-duration integration
-                    // (`0.5 * eff_speed * length`), scaled in the vertex shader by `u.model`.
-                    let eff_speed = raw_speed * self.speed_mult.max(0.0);
-                    let trail_len = (0.5 * eff_speed * length)
-                        .clamp(min_length, max_length)
-                        .max(p.size);
-                    (dx, dy, p.size, trail_len, 1.0f32)
-                }
-            };
-
-            let mut inst_alpha = p.alpha;
-            let (px, py, pz) = if self.perspective {
-                // True perspective projection using `camera_z = ortho_h / (2 * tan(fov_y / 2))`.
-                // Cull particles behind the camera near plane and apply a smooth near-plane fade
-                // instead of clamping behind-camera Z onto a flat plane.
-                let depth = self.camera_z - p.pos[2];
-                let near_clip = (self.camera_z * 0.08).max(24.0);
-                if depth <= near_clip {
-                    continue;
-                }
-                let near_fade_end = near_clip * 2.75;
-                let near_fade =
-                    ((depth - near_clip) / (near_fade_end - near_clip).max(1.0)).clamp(0.0, 1.0);
-                let persp = (self.camera_z / depth).clamp(0.25, 10.0);
-                width *= persp;
-                height *= persp;
-                inst_alpha *= near_fade;
-                (p.pos[0] * persp, p.pos[1] * persp, 0.0)
-            } else {
-                (p.pos[0], p.pos[1], p.pos[2])
-            };
-
-            let uv_rect = if frame_count > 0 {
-                let idx = if self.random_frame {
-                    p.frame_seed % frame_count
-                } else {
-                    let frac = (p.age / p.lifetime.max(1e-4)) * self.seq_multiplier;
-                    ((frac * frame_count as f32) as usize) % frame_count
-                };
-                self.sprite_uv_frames[idx]
+        if matches!(self.renderer_kind, RendererKind::Rope) {
+            let base_uv = if frame_count > 0 {
+                self.sprite_uv_frames[0]
             } else {
                 self.default_uv_rect
             };
-
-            let final_rgb = if let Some((c1, c2)) = self.user_color_blend {
-                let t = p.color[0].clamp(0.0, 1.0);
-                [
-                    c1[0] + (c2[0] - c1[0]) * t,
-                    c1[1] + (c2[1] - c1[1]) * t,
-                    c1[2] + (c2[2] - c1[2]) * t,
-                ]
-            } else {
-                p.color
-            };
-            if self.user_color_blend.is_some() {
-                inst_alpha *= 0.5;
+            let seg_count = particles.len().saturating_sub(1).max(1) as f32;
+            for (seg_idx, pair) in particles.windows(2).enumerate() {
+                let (p0, p1) = (&pair[0], &pair[1]);
+                let alpha = (p0.alpha + p1.alpha) * 0.5;
+                // In WE's `rope` renderer, `size` is the ribbon radius (half-width), so each end
+                // spans `w0 = 2 * p0.size` -> `w1 = 2 * p1.size` as a smoothly tapered trapezoid.
+                // Note: `particles` is ordered oldest-first (`p0` older/tip, `p1` newer/base),
+                // and `dir` points `p0 -> p1` (`c.y = -0.5` is `p0`, `c.y = +0.5` is `p1`).
+                let w0 = (p0.size * 1.4).max(1e-3);
+                let w1 = (p1.size * 1.4).max(0.0);
+                if alpha <= 0.001 || (w0 <= 1e-3 && w1 <= 1e-3) {
+                    continue;
+                }
+                let dx_raw = p1.pos[0] - p0.pos[0];
+                let dy_raw = p1.pos[1] - p0.pos[1];
+                let seg_len = (dx_raw * dx_raw + dy_raw * dy_raw).sqrt();
+                if seg_len <= 1e-3 {
+                    continue;
+                }
+                let (dir_x, dir_y) = (dx_raw / seg_len, dy_raw / seg_len);
+                let mid_x = (p0.pos[0] + p1.pos[0]) * 0.5;
+                let mid_y = (p0.pos[1] + p1.pos[1]) * 0.5;
+                let mid_z = (p0.pos[2] + p1.pos[2]) * 0.5;
+                let avg_rgb = [
+                    (p0.color[0] + p1.color[0]) * 0.5,
+                    (p0.color[1] + p1.color[1]) * 0.5,
+                    (p0.color[2] + p1.color[2]) * 0.5,
+                ];
+                let final_rgb = if let Some((c1, c2)) = self.user_color_blend {
+                    let t = avg_rgb[0].clamp(0.0, 1.0);
+                    [
+                        c1[0] + (c2[0] - c1[0]) * t,
+                        c1[1] + (c2[1] - c1[1]) * t,
+                        c1[2] + (c2[2] - c1[2]) * t,
+                    ]
+                } else {
+                    avg_rgb
+                };
+                let inst_alpha = if self.user_color_blend.is_some() {
+                    alpha * 0.5
+                } else {
+                    alpha
+                };
+                // Slice V continuously along the full rope (`0..1` end-to-end) so beam textures
+                // stay solid across internal joints and only fade smoothly at the rope endpoints.
+                let t0 = seg_idx as f32 / seg_count;
+                let t1 = (seg_idx + 1) as f32 / seg_count;
+                let v0 = base_uv[1] + (base_uv[3] - base_uv[1]) * t0;
+                let v1 = base_uv[1] + (base_uv[3] - base_uv[1]) * t1;
+                let taper = (w1 / w0).clamp(0.0, 8.0);
+                scratch_instances.push(ParticleInstance {
+                    pos_rot: [mid_x, mid_y, mid_z, 2.0 + taper],
+                    axis_size: [dir_x, dir_y, w0, seg_len * 1.04],
+                    color_rgba: [final_rgb[0], final_rgb[1], final_rgb[2], inst_alpha],
+                    uv_rect: [base_uv[0], v0, base_uv[2], v1],
+                });
             }
-            scratch_instances.push(ParticleInstance {
-                pos_rot: [px, py, pz, is_trail_flag],
-                axis_size: [dir_x, dir_y, width, height],
-                color_rgba: [final_rgb[0], final_rgb[1], final_rgb[2], inst_alpha],
-                uv_rect,
-            });
+        } else {
+            for p in particles.iter() {
+                if p.alpha <= 0.001 || p.size <= 1e-5 {
+                    continue;
+                }
+                // In Wallpaper Engine, `sizerandom` specifies a half-scale particle size (`size * 0.5`)
+                // in local emitter space; scaling by `0.5` aligns fog, light shafts, leaves, fireflies,
+                // and raindrops with real WE proportions.
+                let half_size = p.size * 0.5;
+                let (dir_x, dir_y, mut width, mut height, is_trail_flag) = match self.renderer_kind
+                {
+                    RendererKind::Sprite | RendererKind::Rope => {
+                        let (s, c) = p.rot_z.sin_cos();
+                        (s, c, half_size, half_size * self.tex_aspect, 0.0f32)
+                    }
+                    RendererKind::SpriteTrail {
+                        length,
+                        min_length,
+                        max_length,
+                    } => {
+                        let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
+                        let (dx, dy) = if raw_speed > 1e-3 {
+                            (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
+                        } else {
+                            (0.0, 1.0)
+                        };
+                        // WE `spritetrail` (`ComputeParticleTrailTangents` + `ComputeParticlePosition`):
+                        // shares the same `in_ParticleSize = size * 0.5` basis as `Sprite`, stretching
+                        // along the effective velocity (`raw_speed * speed_mult * length * tex_aspect`).
+                        let eff_speed = raw_speed * self.speed_mult.max(0.0);
+                        let up_scale = (eff_speed * length)
+                            .min(max_length)
+                            .max(min_length.max(1.0));
+                        (
+                            dx,
+                            dy,
+                            half_size,
+                            half_size * up_scale * self.tex_aspect,
+                            1.0f32,
+                        )
+                    }
+                    RendererKind::RopeTrail {
+                        length,
+                        min_length,
+                        max_length,
+                    } => {
+                        let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
+                        let (dx, dy) = if raw_speed > 1e-3 {
+                            (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
+                        } else {
+                            (0.0, 1.0)
+                        };
+                        // WE `ropetrail`/`rope` ribbons span full `p.size` across the trail normal
+                        // (`±0.5 * size`) and stretch along velocity with half-duration integration
+                        // (`0.5 * eff_speed * length`), scaled in the vertex shader by `u.model`.
+                        let eff_speed = raw_speed * self.speed_mult.max(0.0);
+                        let trail_len = (0.5 * eff_speed * length)
+                            .clamp(min_length, max_length)
+                            .max(p.size);
+                        (dx, dy, p.size, trail_len, 1.0f32)
+                    }
+                };
+
+                let mut inst_alpha = p.alpha;
+                let (px, py, pz) = if self.perspective {
+                    // True perspective projection using `camera_z = ortho_h / (2 * tan(fov_y / 2))`.
+                    // Cull particles behind the camera near plane and apply a smooth near-plane fade
+                    // instead of clamping behind-camera Z onto a flat plane.
+                    let depth = self.camera_z - p.pos[2];
+                    let near_clip = (self.camera_z * 0.08).max(24.0);
+                    if depth <= near_clip {
+                        continue;
+                    }
+                    let near_fade_end = near_clip * 2.75;
+                    let near_fade = ((depth - near_clip) / (near_fade_end - near_clip).max(1.0))
+                        .clamp(0.0, 1.0);
+                    let persp = (self.camera_z / depth).clamp(0.25, 10.0);
+                    width *= persp;
+                    height *= persp;
+                    inst_alpha *= near_fade;
+                    (p.pos[0] * persp, p.pos[1] * persp, 0.0)
+                } else {
+                    (p.pos[0], p.pos[1], p.pos[2])
+                };
+
+                let uv_rect = if frame_count > 0 {
+                    let idx = if self.random_frame {
+                        p.frame_seed % frame_count
+                    } else {
+                        let frac = (p.age / p.lifetime.max(1e-4)) * self.seq_multiplier;
+                        ((frac * frame_count as f32) as usize) % frame_count
+                    };
+                    self.sprite_uv_frames[idx]
+                } else {
+                    self.default_uv_rect
+                };
+
+                let final_rgb = if let Some((c1, c2)) = self.user_color_blend {
+                    let t = p.color[0].clamp(0.0, 1.0);
+                    [
+                        c1[0] + (c2[0] - c1[0]) * t,
+                        c1[1] + (c2[1] - c1[1]) * t,
+                        c1[2] + (c2[2] - c1[2]) * t,
+                    ]
+                } else {
+                    p.color
+                };
+                if self.user_color_blend.is_some() {
+                    inst_alpha *= 0.5;
+                }
+                scratch_instances.push(ParticleInstance {
+                    pos_rot: [px, py, pz, is_trail_flag],
+                    axis_size: [dir_x, dir_y, width, height],
+                    color_rgba: [final_rgb[0], final_rgb[1], final_rgb[2], inst_alpha],
+                    uv_rect,
+                });
+            }
         }
 
         let count = scratch_instances.len().min(self.max_count);
@@ -2279,7 +2369,7 @@ impl ParticleLayer {
                 if st.particles.len() >= self.max_count {
                     break;
                 }
-                let p = self.spawn_particle(emitter, &mut st.rng);
+                let p = self.spawn_particle(emitter, &mut st.rng, sim_time);
                 st.particles.push(p);
             }
         }
@@ -2489,7 +2579,12 @@ impl ParticleLayer {
         st.particles.retain(|p| p.age < p.lifetime);
     }
 
-    fn spawn_particle(&self, emitter: &EmitterKind, rng: &mut FastRng) -> LiveParticle {
+    fn spawn_particle(
+        &self,
+        emitter: &EmitterKind,
+        rng: &mut FastRng,
+        sim_time: f32,
+    ) -> LiveParticle {
         let pos = match emitter {
             EmitterKind::SphereRandom {
                 origin,
@@ -2573,8 +2668,9 @@ impl ParticleLayer {
                     alpha = rng_exp_range(rng, lo, hi, exp).clamp(0.0, 1.0);
                 }
                 "colorrandom" => {
-                    let c0 = init.get_color_rgb("min").unwrap_or([1.0; 3]);
-                    let c1 = init.get_color_rgb("max").unwrap_or(c0);
+                    // WE defaults: `min = 0 0 0` (black), `max = 255 255 255` (white).
+                    let c0 = init.get_color_rgb("min").unwrap_or([0.0; 3]);
+                    let c1 = init.get_color_rgb("max").unwrap_or([1.0; 3]);
                     let k = rng.f01().powf(exp);
                     for i in 0..3 {
                         color[i] = c0[i] + (c1[i] - c0[i]) * k;
@@ -2603,7 +2699,32 @@ impl ParticleLayer {
                     let smin = init.get_f32("speedmin").unwrap_or(20.0);
                     let smax = init.get_f32("speedmax").unwrap_or(smin);
                     let spd = rng_exp_range(rng, smin, smax, exp);
-                    let ang = rng.range(0.0, TAU);
+                    let fwd = init.get_vec3("forward").unwrap_or([0.0, 1.0, 0.0]);
+                    let fwd_len = (fwd[0] * fwd[0] + fwd[1] * fwd[1]).sqrt();
+                    let base_ang = if fwd_len > 1e-4 {
+                        fwd[1].atan2(fwd[0])
+                    } else {
+                        std::f32::consts::FRAC_PI_2
+                    };
+                    let scale = init.get_f32("scale").unwrap_or(1.0);
+                    let ang = if scale.abs() <= 1e-4 {
+                        base_ang
+                    } else {
+                        let timescale = init.get_f32("timescale").unwrap_or(1.0);
+                        let offset = init.get_f32("offset").unwrap_or(0.0);
+                        let pmin = init.get_f32("phasemin").unwrap_or(0.0);
+                        let pmax = init.get_f32("phasemax").unwrap_or(pmin);
+                        let phase = if (pmax - pmin).abs() > 1e-5 {
+                            rng.range(pmin, pmax)
+                        } else {
+                            pmin
+                        };
+                        let t = sim_time * timescale + offset + phase;
+                        // Smooth time-coherent curl oscillation around `forward` so rope/vapor
+                        // streams sway gently rather than scattering or kinking frantically.
+                        let wave = (t * 0.35).sin() * 0.70 + (t * 0.65 + 1.3).sin() * 0.30;
+                        base_ang + wave * scale * 0.90
+                    };
                     vel[0] += ang.cos() * spd;
                     vel[1] += ang.sin() * spd;
                 }
@@ -2697,7 +2818,10 @@ fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
                 max_length,
             };
         }
-        if r.name.eq_ignore_ascii_case("rope") || r.name.eq_ignore_ascii_case("ropetrail") {
+        if r.name.eq_ignore_ascii_case("rope") {
+            return RendererKind::Rope;
+        }
+        if r.name.eq_ignore_ascii_case("ropetrail") {
             let length = r.get_f32("length").unwrap_or(0.5).max(0.01);
             let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
             let max_length = r.get_f32("maxlength").unwrap_or(256.0).max(1.0);
@@ -2864,7 +2988,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_ropetrail_renderer_with_expected_defaults() {
+    fn parses_rope_and_ropetrail_renderers_distinctly() {
+        let rope_entry: ParticleEntry = serde_json::from_str(r#"{"name":"rope"}"#).unwrap();
+        assert!(matches!(parse_renderer(&[rope_entry]), RendererKind::Rope));
+
         let entry: ParticleEntry =
             serde_json::from_str(r#"{"name":"ropetrail","length":0.5}"#).unwrap();
         match parse_renderer(&[entry]) {

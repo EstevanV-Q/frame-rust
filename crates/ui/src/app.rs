@@ -486,10 +486,10 @@ pub struct UiApp {
 }
 
 fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
-    if lang_id & 0x03ff == 0x0004 {
-        "zh-CN"
-    } else {
-        "en"
+    match lang_id & 0x03ff {
+        0x0004 => "zh-CN",
+        0x001f => "tr",
+        _ => "en",
     }
 }
 
@@ -511,7 +511,7 @@ fn preset_label(language: &str, preset: &str) -> &'static str {
 
 fn tray_labels_for_language(language: &str) -> TrayLabels {
     let defaults = TrayLabels::default();
-    if language != "zh-CN" {
+    if language == "en" {
         return defaults;
     }
     TrayLabels {
@@ -541,10 +541,9 @@ impl UiApp {
             settings.language = detect_system_language().to_string();
             let _ = settings.save(&config_path);
         }
-        // Reconcile displayed auto-start toggle with live HKCU Run + StartupApproved state,
-        // self-healing stale `.exe` paths if the user moved or upgraded frame-rust.
-        settings.start_with_windows =
-            crate::autostart::reconcile_autostart_on_launch(settings.start_with_windows);
+        // Reconcile displayed auto-start toggle with live HKCU Run + StartupApproved state
+        // (read-only unless an existing Run entry points to a deleted moved/old `.exe`).
+        settings.start_with_windows = crate::autostart::reconcile_autostart_on_launch();
         let previews = PreviewRegistry::default();
         let language = Arc::new(RwLock::new(settings.language.clone()));
         let supervisor = WallpaperSupervisor::new();
@@ -881,9 +880,12 @@ impl UiApp {
                     Ok(dir) => {
                         self.rescan_library();
                         let fb_note = if outcome.audio_fallback_used {
-                            " (pre-muxed audio — install ffmpeg for HD audio)"
+                            self.tr_ui(
+                                "yt.toast.audioFallbackNote",
+                                " (pre-muxed audio — install ffmpeg for HD audio)",
+                            )
                         } else {
-                            ""
+                            String::new()
                         };
                         if outcome.apply {
                             let target_mon = self.settings.resolved_default_monitor().to_string();
@@ -905,26 +907,38 @@ impl UiApp {
                                     self.sync_tray_tooltip();
                                     UiToast {
                                         kind: "ok".into(),
-                                        message: format!(
-                                            "Imported & applied {}{fb_note}",
-                                            outcome.title
+                                        message: self.tr_ui_fmt(
+                                            "yt.toast.importedApplied",
+                                            "Imported & applied {title}{note}",
+                                            &[
+                                                ("title", outcome.title.as_str()),
+                                                ("note", fb_note.as_str()),
+                                            ],
                                         ),
                                     }
                                 }
                                 Err(err) => UiToast {
                                     kind: "error".into(),
-                                    message: format!(
-                                        "Imported {}, launch failed: {err}",
-                                        outcome.title
+                                    message: self.tr_ui_fmt(
+                                        "yt.toast.importedLaunchFailed",
+                                        "Imported {title}, launch failed: {error}",
+                                        &[
+                                            ("title", outcome.title.as_str()),
+                                            ("error", err.as_str()),
+                                        ],
                                     ),
                                 },
                             }
                         } else {
                             UiToast {
                                 kind: "ok".into(),
-                                message: format!(
-                                    "Imported {} into Installed{fb_note}",
-                                    outcome.title
+                                message: self.tr_ui_fmt(
+                                    "yt.toast.importedInstalled",
+                                    "Imported {title} into Installed{note}",
+                                    &[
+                                        ("title", outcome.title.as_str()),
+                                        ("note", fb_note.as_str()),
+                                    ],
                                 ),
                             }
                         }
@@ -1423,8 +1437,12 @@ impl UiApp {
                 self.push_state_to_ui(None);
             }
             UiRequest::SetLanguage { language } => {
-                self.settings.language =
-                    if language == "zh-CN" { "zh-CN" } else { "en" }.to_string();
+                self.settings.language = match language.as_str() {
+                    "zh-CN" => "zh-CN",
+                    "tr" => "tr",
+                    _ => "en",
+                }
+                .to_string();
                 if let Ok(mut guard) = self.language.write() {
                     *guard = self.settings.language.clone();
                 }
@@ -2256,15 +2274,33 @@ impl UiApp {
             UiRequest::SetAutostart { enabled } => {
                 let toast = match crate::autostart::set_autostart_enabled(enabled) {
                     Ok(()) => {
-                        self.settings.start_with_windows = enabled;
+                        let tm_disabled =
+                            enabled && crate::autostart::is_task_manager_startup_disabled();
+                        self.settings.start_with_windows = enabled && !tm_disabled;
                         let _ = self.settings.save(&self.config_path);
-                        UiToast {
-                            kind: "ok".into(),
-                            message: if enabled {
-                                self.tr_ui("toast.autostartEnabled", "Start with Windows enabled")
-                            } else {
-                                self.tr_ui("toast.autostartDisabled", "Start with Windows disabled")
-                            },
+                        if tm_disabled {
+                            UiToast {
+                                kind: "info".into(),
+                                message: self.tr_ui(
+                                    "toast.autostartBlockedByTaskManager",
+                                    "frame-rust is disabled in Windows Task Manager → Startup apps — enable it there to start with Windows",
+                                ),
+                            }
+                        } else {
+                            UiToast {
+                                kind: "ok".into(),
+                                message: if enabled {
+                                    self.tr_ui(
+                                        "toast.autostartEnabled",
+                                        "Start with Windows enabled",
+                                    )
+                                } else {
+                                    self.tr_ui(
+                                        "toast.autostartDisabled",
+                                        "Start with Windows disabled",
+                                    )
+                                },
+                            }
                         }
                     }
                     Err(err) => UiToast {
@@ -2336,8 +2372,10 @@ impl UiApp {
                 if self.yt_task_active {
                     self.push_state_to_ui(Some(UiToast {
                         kind: "info".into(),
-                        message: "A YouTube download is already in progress. Cancel it first."
-                            .into(),
+                        message: self.tr_ui(
+                            "yt.toast.downloadInProgress",
+                            "A YouTube download is already in progress. Cancel it first.",
+                        ),
                     }));
                 } else {
                     let parsed_quality = YouTubeQuality::parse(&quality).unwrap_or_default();
@@ -2370,7 +2408,10 @@ impl UiApp {
                 if self.yt_task_active {
                     self.push_state_to_ui(Some(UiToast {
                         kind: "info".into(),
-                        message: "A YouTube task is already in progress. Cancel it first.".into(),
+                        message: self.tr_ui(
+                            "yt.toast.taskInProgress",
+                            "A YouTube task is already in progress. Cancel it first.",
+                        ),
                     }));
                 } else {
                     let parsed_quality = YouTubeQuality::parse(&quality).unwrap_or_default();
@@ -2931,9 +2972,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_ui_language_detection_uses_chinese_and_falls_back_to_english() {
+    fn windows_ui_language_detection_uses_supported_languages_and_falls_back_to_english() {
         assert_eq!(language_from_windows_lang_id(0x0804), "zh-CN"); // Chinese (PRC)
         assert_eq!(language_from_windows_lang_id(0x0404), "zh-CN"); // Chinese (Taiwan)
+        assert_eq!(language_from_windows_lang_id(0x041f), "tr"); // Turkish (Turkey)
         assert_eq!(language_from_windows_lang_id(0x0409), "en"); // English (US)
         assert_eq!(language_from_windows_lang_id(0x0411), "en"); // Japanese
     }
